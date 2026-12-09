@@ -50,7 +50,7 @@ class HostingView;
 class ConsoleView;
 class SettingsView;
 
-inline constexpr const char* kAppVersion = "1.5.0";
+inline constexpr const char* kAppVersion = "1.5.1";
 
 class App {
 public:

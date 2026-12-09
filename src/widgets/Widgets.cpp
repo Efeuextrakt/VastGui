@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <numeric>
 #include <set>
+#include <vector>
 
 namespace vast::ui {
 
@@ -227,6 +228,53 @@ bool groupHeaderImpl(const char* strId, const char* label, bool forceOpen, const
     return shown;
 }
 
+// Row heights are only final when the row ends, so TableRowSelectable highlights with the height measured last
+// frame. Each call records where its row starts; the next call in the same table (next row) or, for the last row,
+// the end-of-frame hook (the table still holds the last row's bottom then) stores that row's height.
+struct RowMeasure {
+    ImGuiID table = 0;
+    ImGuiID row = 0;
+    int frame = -1;
+    float y1 = 0.0f;
+};
+std::vector<RowMeasure> g_rowMeasures;  // one row in flight per table
+
+void storeRowHeight(ImGuiTable* table, const RowMeasure& m, float y2) {
+    if (y2 <= m.y1) return;
+    ImGuiStorage& storage = table->InnerWindow->StateStorage;
+    storage.SetFloat(m.row, y2 - m.y1);
+    storage.SetFloat(table->ID, y2 - m.y1);  // fallback for rows not measured yet
+}
+
+void measureLastRows(ImGuiContext* ctx, ImGuiContextHook*) {
+    for (const RowMeasure& m : g_rowMeasures) {
+        if (m.frame != ctx->FrameCount) continue;
+        ImGuiTable* table = ImGui::TableFindByID(m.table);
+        if (table && table->LastFrameActive == m.frame) storeRowHeight(table, m, table->RowPosY2);
+    }
+    g_rowMeasures.clear();
+}
+
+void recordRowStart(ImGuiTable* table, ImGuiID rowKey) {
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    static ImGuiContext* hooked = nullptr;
+    if (hooked != ctx) {
+        ImGuiContextHook hook;
+        hook.Type = ImGuiContextHookType_EndFramePre;
+        hook.Callback = measureLastRows;
+        ImGui::AddContextHook(ctx, &hook);
+        hooked = ctx;
+    }
+    const int frame = ImGui::GetFrameCount();
+    auto it = std::find_if(g_rowMeasures.begin(), g_rowMeasures.end(), [&](const RowMeasure& m) { return m.table == table->ID; });
+    if (it == g_rowMeasures.end()) {
+        it = g_rowMeasures.insert(g_rowMeasures.end(), RowMeasure{});
+    } else if (it->frame == frame) {
+        storeRowHeight(table, *it, table->RowPosY1);
+    }
+    *it = {table->ID, rowKey, frame, table->RowPosY1};
+}
+
 }  // namespace
 
 bool SmallCheckbox(const char* label, bool* v) {
@@ -266,23 +314,8 @@ bool TableRowSelectable(const char* label, bool selected) {
     ImGui::PopStyleColor(3);
     if (!table) return clicked;
 
-    // Row heights are only final when the row ends, so the highlight uses the height measured last frame: each
-    // call records where its row starts, and the next call (next row of the same table) stores that row's height.
-    struct Pending {
-        ImGuiID table = 0;
-        int frame = -1;
-        ImGuiID row = 0;
-        float y1 = 0.0f;
-    };
-    static Pending pending;
-    ImGuiStorage* storage = ImGui::GetStateStorage();
-    const int frame = ImGui::GetFrameCount();
-    if (pending.table == table->ID && pending.frame == frame && table->RowPosY1 > pending.y1) {
-        const float h = table->RowPosY1 - pending.y1;
-        storage->SetFloat(pending.row, h);
-        storage->SetFloat(table->ID, h);  // fallback for rows not measured yet (e.g. the last one)
-    }
-    pending = {table->ID, frame, rowKey, table->RowPosY1};
+    recordRowStart(table, rowKey);
+    ImGuiStorage* storage = &table->InnerWindow->StateStorage;
 
     // Hover of the whole row (as tracked by the table, last frame) so the whole row reacts.
     const bool rowHovered = ImGui::TableGetHoveredRow() == ImGui::TableGetRowIndex();
@@ -296,7 +329,8 @@ bool TableRowSelectable(const char* label, bool selected) {
                                                                                                   : ImGuiCol_HeaderHovered)
                                       : ImGuiCol_Header;
         const float fallback = storage->GetFloat(table->ID, ImGui::GetTextLineHeight() + style.CellPadding.y * 2.0f);
-        const float h = storage->GetFloat(rowKey, fallback);
+        // Cells drawn so far this frame (and the row's min height) are already in RowPosY2: never go below that.
+        const float h = std::max(storage->GetFloat(rowKey, fallback), table->RowPosY2 - table->RowPosY1);
         // Full row height, slightly inset so neighbouring highlights stay apart; rounded like dropdown rows.
         const float insetX = std::floor(style.CellPadding.x * 0.5f);
         const ImRect& clip = table->BgClipRect;

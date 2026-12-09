@@ -78,6 +78,22 @@ struct LaterCharge {
 };
 [[nodiscard]] std::optional<double> creditRunOutHours(double credit, double rate, std::vector<LaterCharge> later);
 
+// Billing rows from GET /api/v1/invoices/ (payments) and GET /api/v0/charges/ (per-contract charges), both lists of
+// {start, end, type, source, description, amount, metadata, items}. Rows come out newest first with "kind"
+// ("invoice" / "charge"), "amount" as the effect on the balance (charges negative, like `vastai show invoices-v1`),
+// flattened metadata and a charge's per-type items summarised in "details". Rows with a zero amount are dropped.
+// Daily totals spread a charge evenly over the days it covers, clipped to [rangeStart, rangeEnd] (0 = open).
+struct BillingSummary {
+    json rows = json::array();
+    double charges = 0;  // taken from the balance
+    double credits = 0;  // added to the balance
+    std::vector<double> days;  // epoch seconds (midnight UTC), ascending
+    std::vector<double> dayCharges;
+    std::vector<double> dayCredits;
+};
+[[nodiscard]] BillingSummary summarizeBilling(const json& invoices, const json& charges, double rangeStart = 0,
+                                              double rangeEnd = 0);
+
 // Deverified offers are only shown when both "Unverified" and its "Deverified" sub-option are on.
 [[nodiscard]] bool passesVerificationFilter(const Offer& o, const SearchFilters& f);
 

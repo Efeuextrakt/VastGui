@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.5.1 - 2026-12-09
+
+### vast.ai API v1
+- The instance list uses `GET /api/v1/instances/` (the v0 list is deprecated by vast.ai), following all pages
+  (25 instances each), so accounts with many instances still see all of them.
+- Audit logs use `GET /api/v1/audit_logs/`: newest first, up to the latest 2048 entries.
+- Billing uses `GET /api/v1/invoices/` (payments, transfers, payouts) plus `GET /api/v0/charges/` (per-instance and
+  volume charges) instead of the undocumented `/users/me/invoices`. The table shows both, newest first, with
+  *kind*, *source*, *label* and the charge breakdown in *details*; *amount* is the effect on the balance (charges
+  negative). The chart spreads a charge over the days it covers within the selected range.
+- All other calls stay on `/api/v0`, as vast.ai has no v1 for them.
+
+### Tables
+- Fixed: the row highlight (Instances, offer tables, JSON tables) of the last row - and so of a table with a single
+  row - was only text-line high, shifted up against its badges, bars and buttons. It now covers the full row.
+
 ## 1.5.0 - 2026-11-24
 
 ### Search: reserved discounts

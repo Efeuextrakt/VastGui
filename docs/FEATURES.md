@@ -166,7 +166,9 @@ search to search because the server keeps sampling. Each request at limit 1000 d
 - Current credit and balance, and when the credit runs out at the current instance costs: time left and the local
   date and time (red under 1 day, orange under 3 days). Prepaid instances count from when their prepaid credit is
   used up, at their normal price. Bandwidth, new rentals and price changes are not included.
-- Invoices and charges for a date range, chart and CSV export.
+- Invoices (payments, transfers, payouts) and per-instance / volume charges for a date range in one table, newest
+  first, with the amount's effect on the balance and the charge breakdown (GPU, disk, bandwidth); chart (a charge
+  is spread over the days it covers) and CSV export.
 
 ## Keys
 

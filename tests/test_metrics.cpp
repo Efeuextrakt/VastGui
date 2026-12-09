@@ -317,4 +317,46 @@ TEST_SUITE("Metrics") {
         f.templateRequirements = templateRequirements("", "docker.io/me/app:latest");
         CHECK(f.templateRequirements.empty());
     }
+
+    TEST_CASE("billing: v1 invoices and charges merge into balance-signed rows and daily totals") {
+        const double day = 86400.0;
+        const double d0 = 1767225600.0;  // 2026-01-01 00:00 UTC
+        // Shapes from the vast.ai API reference (GET /api/v1/invoices/, GET /api/v0/charges/).
+        const json invoices = json::array({
+            {{"start", d0 + 3 * day + 100}, {"end", d0 + 3 * day + 400}, {"type", "credit"}, {"source", "stripe"},
+             {"description", "Manual Billing"}, {"amount", -25.0},
+             {"metadata", {{"invoice_id", 2185418}, {"service", "stripe_payments"}}}, {"items", json::array()}},
+            {{"start", d0 + 1 * day}, {"end", nullptr}, {"type", "credit"}, {"amount", 0.0}},  // dropped
+        });
+        const json charges = json::array({
+            // Contract started before the range: only the 4 days inside it carry the charge.
+            {{"start", d0 - 10 * day}, {"end", d0 + 3 * day + 5}, {"type", "instance"}, {"source", "instance-123"},
+             {"description", "Instance 123 Charges"}, {"amount", 8.0}, {"metadata", {{"label", "train"}}},
+             {"items", json::array({{{"type", "gpu"}, {"description", "96.000 hours at $0.070/hour"}, {"amount", 6.72}},
+                                    {{"type", "disk"}, {"amount", 1.28}}})}},
+        });
+
+        const BillingSummary s = summarizeBilling(invoices, charges, d0, d0 + 30 * day);
+        REQUIRE(s.rows.size() == 2);
+        CHECK(s.rows[0]["kind"] == "invoice");  // newest first
+        CHECK(s.rows[0]["amount"].get<double>() == doctest::Approx(25.0));
+        CHECK(s.rows[0]["service"] == "stripe_payments");
+        CHECK(s.rows[1]["kind"] == "charge");
+        CHECK(s.rows[1]["amount"].get<double>() == doctest::Approx(-8.0));
+        CHECK(s.rows[1]["label"] == "train");
+        CHECK(s.rows[1]["details"] == "gpu: 96.000 hours at $0.070/hour; disk: 1.28");
+        CHECK_FALSE(s.rows[1].contains("items"));
+        CHECK(s.credits == doctest::Approx(25.0));
+        CHECK(s.charges == doctest::Approx(8.0));
+
+        REQUIRE(s.days.size() == 4);
+        CHECK(s.days.front() == doctest::Approx(d0));
+        CHECK(s.days.back() == doctest::Approx(d0 + 3 * day));
+        for (double c : s.dayCharges) CHECK(c == doctest::Approx(2.0));
+        CHECK(s.dayCredits.back() == doctest::Approx(25.0));
+
+        // Transfers and payouts keep the sign the API reports.
+        const json payout = json::array({{{"start", d0}, {"type", "payout"}, {"amount", -40.0}}});
+        CHECK(summarizeBilling(payout, json::array()).rows[0]["amount"].get<double>() == doctest::Approx(-40.0));
+    }
 }

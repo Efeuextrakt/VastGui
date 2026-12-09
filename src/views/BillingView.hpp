@@ -24,10 +24,15 @@ public:
 
 private:
     void load(App& app);
-    Resource invoices_;
+    void rebuild();
+    Resource invoices_;  // payments (v1 invoices)
+    Resource charges_;   // per-contract charges
     std::string start_;
     std::string end_;
+    double rangeFrom_ = 0;  // range of the last load (epoch seconds)
+    double rangeTo_ = 0;
     ui::JsonTableState table_;
+    json rows_ = json::array();
     DailySeries series_;
     double totalCharges_ = 0;
     double totalCredits_ = 0;

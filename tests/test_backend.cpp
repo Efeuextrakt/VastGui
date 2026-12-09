@@ -137,6 +137,34 @@ TEST_SUITE("Backend") {
         CHECK(RestBackend::buildUrl("https://x", s).rfind("https://run.vast.ai/get_endpoint_logs/?", 0) == 0);
     }
 
+    TEST_CASE("v1 list endpoints: paged requests and page merging") {
+        const auto list = cmd::showInstances();
+        CHECK(list.rest.transform == RestTransform::Paginate);
+        CHECK(list.rest.extractKey == "instances");
+        CHECK(RestBackend::buildUrl("https://x", list.rest) ==
+              "https://x/api/v1/instances/?limit=25&order_by=%5B%7B%22col%22%3A%22id%22%2C%22dir%22%3A%22asc%22%7D%5D");
+
+        const auto logs = cmd::showAuditLogs();
+        CHECK(logs.rest.path == "/api/v1/audit_logs/");
+        CHECK(logs.rest.maxItems == 2048);
+
+        const auto inv = cmd::showInvoices("2026-01-01", "2026-01-31");
+        CHECK(inv.rest.path == "/api/v1/invoices/");
+        CHECK(inv.rest.query["select_filters"] == json{{"when", {{"gte", 1767225600.0}, {"lte", 1769903999.0}}}});
+        const auto ch = cmd::showCharges("2026-01-01", "2026-01-31");
+        CHECK(RestBackend::buildUrl("https://x", ch.rest).rfind("https://x/api/v0/charges/?", 0) == 0);
+        CHECK(ch.rest.query["select_filters"] == json{{"day", {{"gte", 1767225600.0}, {"lte", 1769903999.0}}}});
+        CHECK(ch.rest.extractKey == "results");
+
+        json items = json::array();
+        CHECK(RestBackend::appendPage(items, json{{"instances", {{{"id", 1}}, {{"id", 2}}}}, {"next_token", "abc"}},
+                                      "instances") == "abc");
+        CHECK(RestBackend::appendPage(items, json{{"instances", {{{"id", 3}}}}, {"next_token", nullptr}}, "instances").empty());
+        CHECK(RestBackend::appendPage(items, json{{"success", true}}, "instances").empty());
+        REQUIRE(items.size() == 3);
+        CHECK(items[2]["id"] == 3);
+    }
+
     TEST_CASE("command catalogue: instances") {
         const auto d1 = cmd::destroyInstances({7});
         CHECK(d1.rest.method == HttpMethod::Delete);

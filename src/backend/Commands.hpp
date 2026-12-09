@@ -183,8 +183,9 @@ struct WorkergroupParams {
 [[nodiscard]] ApiCall showDeployments();
 [[nodiscard]] ApiCall deleteDeployment(Id id);
 
-// Billing
-[[nodiscard]] ApiCall showInvoices(const std::string& startDate, const std::string& endDate);
+// Billing (dates are YYYY-MM-DD, the end date inclusive)
+[[nodiscard]] ApiCall showInvoices(const std::string& startDate, const std::string& endDate);  // payments
+[[nodiscard]] ApiCall showCharges(const std::string& startDate, const std::string& endDate);   // per-contract charges
 [[nodiscard]] ApiCall showEarnings(const std::string& startDate, const std::string& endDate, std::optional<Id> machineId);
 
 // Team

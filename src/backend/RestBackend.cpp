@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
+#include <optional>
 #include <regex>
 #include <thread>
 
@@ -85,7 +87,48 @@ std::string errorMessage(const HttpResponse& r) {
     return "HTTP " + std::to_string(r.status) + (msg.empty() ? "" : ": " + msg);
 }
 
+// Sends `req`, retrying rate limits (and gateway errors for GETs) with backoff.
+HttpResponse sendWithRetry(const HttpRequest& req, HttpMethod method, const std::stop_token& stop) {
+    HttpResponse resp;
+    auto backoff = std::chrono::milliseconds(150);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        resp = httpRequest(req, stop);
+        if (stop.stop_requested()) break;
+        // 429 means the request was rejected unprocessed; 5xx gateway errors may hide a request that did go
+        // through, so only GETs are retried there (a repeated PUT /asks/ could rent a second instance).
+        const bool gatewayError = resp.status == 502 || resp.status == 503 || resp.status == 504;
+        const bool retryable = resp.status == 429 || (gatewayError && method == HttpMethod::Get);
+        if (!retryable || attempt == 2) break;
+        auto wait = backoff;
+        if (auto ra = jsonutil::parseDouble(resp.retryAfter); ra && *ra <= 60) {
+            wait = std::chrono::milliseconds(static_cast<long long>(*ra * 1000));
+        }
+        if (resp.body.find("search_quota_exceeded") != std::string::npos) break;
+        if (!sleepInterruptible(wait, stop)) break;
+        backoff = backoff * 3 / 2;
+    }
+    return resp;
+}
+
+// The message of a 2xx response that reports {"success": false, ...}.
+std::optional<std::string> apiFailure(const json& data) {
+    if (auto ok = jsonutil::optBool(data, "success"); ok && !*ok) {
+        return jsonutil::str(data, "msg", jsonutil::str(data, "error_msg", jsonutil::str(data, "error", "request failed")));
+    }
+    return std::nullopt;
+}
+
+// Safety net against a server that keeps handing out tokens.
+constexpr int kMaxPages = 1000;
+
 }  // namespace
+
+std::string RestBackend::appendPage(json& items, const json& page, const std::string& key) {
+    if (const json* list = jsonutil::find(page, key); list && list->is_array()) {
+        for (const auto& item : *list) items.push_back(item);
+    }
+    return jsonutil::str(page, "next_token");
+}
 
 ApiResult RestBackend::execute(const ApiCall& call, std::stop_token stop) {
     ApiResult res;
@@ -125,27 +168,11 @@ ApiResult RestBackend::execute(const ApiCall& call, std::stop_token stop) {
         req.headers.emplace_back("Content-Type", "application/json");
     }
 
-    HttpResponse resp;
-    auto backoff = std::chrono::milliseconds(150);
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        resp = httpRequest(req, stop);
-        if (stop.stop_requested()) {
-            res.cancelled = true;
-            res.error = "cancelled";
-            return finish(res);
-        }
-        // 429 means the request was rejected unprocessed; 5xx gateway errors may hide a request that did go
-        // through, so only GETs are retried there (a repeated PUT /asks/ could rent a second instance).
-        const bool gatewayError = resp.status == 502 || resp.status == 503 || resp.status == 504;
-        const bool retryable = resp.status == 429 || (gatewayError && spec.method == HttpMethod::Get);
-        if (!retryable || attempt == 2) break;
-        auto wait = backoff;
-        if (auto ra = jsonutil::parseDouble(resp.retryAfter); ra && *ra <= 60) {
-            wait = std::chrono::milliseconds(static_cast<long long>(*ra * 1000));
-        }
-        if (resp.body.find("search_quota_exceeded") != std::string::npos) break;
-        if (!sleepInterruptible(wait, stop)) break;
-        backoff = backoff * 3 / 2;
+    HttpResponse resp = sendWithRetry(req, spec.method, stop);
+    if (stop.stop_requested()) {
+        res.cancelled = true;
+        res.error = "cancelled";
+        return finish(res);
     }
 
     res.code = resp.status;
@@ -192,11 +219,51 @@ ApiResult RestBackend::execute(const ApiCall& call, std::stop_token stop) {
             res.error = "timed out waiting for result";
             return finish(res);
         }
+        case RestTransform::Paginate: {
+            json items = json::array();
+            RestSpec page = spec;
+            std::string token;
+            for (int pages = 1;; ++pages) {
+                if (auto failure = apiFailure(res.data)) {
+                    res.error = *failure;
+                    return finish(res);
+                }
+                std::string next = appendPage(items, res.data, spec.extractKey);
+                if (next.empty() || next == token || pages >= kMaxPages) break;
+                if (spec.maxItems && items.size() >= spec.maxItems) break;
+                token = std::move(next);
+                page.query["after_token"] = token;
+                if (spec.maxItems && page.query.contains("limit") && page.query["limit"].is_number_integer()) {
+                    const auto remaining = static_cast<long long>(spec.maxItems - items.size());
+                    page.query["limit"] = std::min(spec.query["limit"].get<long long>(), remaining);
+                }
+                req.url = buildUrl(server_, page);
+                resp = sendWithRetry(req, spec.method, stop);
+                if (stop.stop_requested()) {
+                    res.cancelled = true;
+                    res.error = "cancelled";
+                    return finish(res);
+                }
+                res.code = resp.status;
+                if (resp.status < 200 || resp.status >= 300) {
+                    res.text = resp.body;
+                    res.error = errorMessage(resp);
+                    return finish(res);
+                }
+                res.data = json::parse(resp.body, nullptr, false);
+                if (res.data.is_discarded()) res.data = nullptr;
+            }
+            if (spec.maxItems && items.size() > spec.maxItems) {
+                items.erase(items.begin() + static_cast<std::ptrdiff_t>(spec.maxItems), items.end());
+            }
+            res.data = std::move(items);
+            res.text = res.data.dump();
+            break;
+        }
         case RestTransform::None: break;
     }
-    if (auto ok = jsonutil::optBool(res.data, "success"); ok && !*ok) {
-        res.error = jsonutil::str(res.data, "msg",
-                                  jsonutil::str(res.data, "error_msg", jsonutil::str(res.data, "error", "request failed")));
+    if (auto failure = apiFailure(res.data)) {
+        res.error = *failure;
         return finish(res);
     }
     res.ok = true;

@@ -95,26 +95,21 @@ void barChart(const char* id, const DailySeries& s, const char* primaryLabel, co
 // ---- Billing ------------------------------------------------------------------
 
 void BillingView::load(App& app) {
-    invoices_.fetch(app, cmd::showInvoices(start_, end_), [this](Resource& r, const ApiResult&) {
-        series_ = {};
-        totalCharges_ = totalCredits_ = 0;
-        std::map<double, std::pair<double, double>> byDay;
-        for (const auto& row : jsonutil::extractArray(r.data, {"invoices"})) {
-            const auto t = rowTime(row);
-            const double amount = std::abs(jsonutil::num(row, "amount"));
-            const std::string type = jsonutil::str(row, "type");
-            const bool credit = type == "payment" || type == "credit" || jsonutil::optBool(row, "is_credit").value_or(false);
-            (credit ? totalCredits_ : totalCharges_) += amount;
-            if (!t) continue;
-            auto& d = byDay[std::floor(*t / 86400.0) * 86400.0];
-            (credit ? d.second : d.first) += amount;
-        }
-        for (const auto& [day, v] : byDay) {
-            series_.days.push_back(day);
-            series_.primary.push_back(v.first);
-            series_.secondary.push_back(v.second);
-        }
-    });
+    rangeFrom_ = fmt::epochFromDate(start_).value_or(0.0);
+    const auto to = fmt::epochFromDate(end_);
+    rangeTo_ = to ? *to + 86399.0 : 0.0;
+    const auto after = [this](Resource&, const ApiResult&) { rebuild(); };
+    invoices_.fetch(app, cmd::showInvoices(start_, end_), after);
+    charges_.fetch(app, cmd::showCharges(start_, end_), after);
+}
+
+void BillingView::rebuild() {
+    BillingSummary s = summarizeBilling(jsonutil::extractArray(invoices_.data, {"results"}),
+                                        jsonutil::extractArray(charges_.data, {"results"}), rangeFrom_, rangeTo_);
+    rows_ = std::move(s.rows);
+    totalCharges_ = s.charges;
+    totalCredits_ = s.credits;
+    series_ = {std::move(s.days), std::move(s.dayCharges), std::move(s.dayCredits)};
 }
 
 void BillingView::draw(App& app) {
@@ -175,25 +170,25 @@ void BillingView::draw(App& app) {
     ImGui::Spacing();
 
     dateRange(start_, end_);
-    if (ui::BusyButton(ICON_FA_MAGNIFYING_GLASS, "Load invoices", invoices_.loading) ||
-        (!invoices_.loaded && !invoices_.loading && invoices_.attemptedAt == 0 && !app.apiKey().key.empty())) {
+    const bool loading = invoices_.loading || charges_.loading;
+    if (ui::BusyButton(ICON_FA_MAGNIFYING_GLASS, "Load invoices", loading) ||
+        (!invoices_.loaded && !loading && invoices_.attemptedAt == 0 && !app.apiKey().key.empty())) {
         load(app);
     }
     ImGui::SameLine();
-    const json rows = jsonutil::extractArray(invoices_.data, {"invoices"});
-    if (ui::SecondaryButton(ICON_FA_FILE_CSV " Export CSV")) exportCsv(app, rows, "vast_invoices.csv");
-    ui::InlineError(invoices_.error);
+    if (ui::SecondaryButton(ICON_FA_FILE_CSV " Export CSV")) exportCsv(app, rows_, "vast_invoices.csv");
+    ui::InlineError(invoices_.error.empty() ? charges_.error : invoices_.error);
 
     ImGui::Text("Charges: %s   Credits/payments: %s   (%zu items)", fmt::money(totalCharges_, st.currency, 2).c_str(),
-                fmt::money(totalCredits_, st.currency, 2).c_str(), rows.size());
+                fmt::money(totalCredits_, st.currency, 2).c_str(), rows_.size());
     barChart("##charges", series_, "Charges", "Credits", ImGui::GetFontSize() * 13);
     ui::JsonTableOptions opts;
-    opts.preferredColumns = {"timestamp", "type", "description", "quantity", "rate", "amount", "instance_id", "machine_id"};
+    opts.preferredColumns = {"start", "end", "kind", "type", "source", "label", "description", "amount", "details"};
     opts.formatCell = [](const std::string& col, const json& v) {
-        if (col == "timestamp" && v.is_number()) return fmt::dateTimeFromEpoch(v.get<double>());
+        if ((col == "start" || col == "end") && v.is_number()) return fmt::dateTimeFromEpoch(v.get<double>());
         return v.is_null() ? std::string{} : jsonutil::scalarToString(v);
     };
-    ui::JsonTable("##invoices", rows, table_, opts);
+    ui::JsonTable("##invoices", rows_, table_, opts);
 }
 
 // ---- Earnings -----------------------------------------------------------------

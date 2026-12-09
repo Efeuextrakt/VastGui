@@ -6,6 +6,7 @@
 
 #include <any>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <string>
@@ -30,6 +31,7 @@ enum class RestTransform {
     ExtractKey,     // response[extractKey]
     PollResultUrl,  // response.result_url -> fetch text (logs, execute)
     StripApiKey,    // drop "api_key" from the response (show user)
+    Paginate,       // keyset-paginated v1 list: follow next_token (sent as after_token), concatenate response[extractKey]
 };
 
 struct RestSpec {
@@ -39,6 +41,7 @@ struct RestSpec {
     std::optional<json> body;
     RestTransform transform = RestTransform::None;
     std::string extractKey;
+    std::size_t maxItems = 0;          // Paginate: stop after this many items (0 = all pages)
     bool injectApiKey = false;         // some endpoints expect "api_key" inside the JSON body
 };
 

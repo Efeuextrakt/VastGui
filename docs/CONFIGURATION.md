@@ -21,9 +21,11 @@ Create keys at <https://cloud.vast.ai/manage-keys/>. Offer search works without 
 
 ## vast.ai API
 
-All calls go straight to `https://console.vast.ai/api/v0` (plus `run.vast.ai` for serverless logs / worker
+All calls go straight to `https://console.vast.ai/api` (plus `run.vast.ai` for serverless logs / worker
 updates) through WinHTTP on Windows and libcurl on Linux, mirroring the requests of the official `vastai` CLI /
-SDK. Details:
+SDK. The instance list, audit logs and invoices use the paginated `/api/v1` endpoints (all pages are fetched;
+audit logs stop at the newest 2048 entries), template updates `/api/v1/template/`; everything else is on `/api/v0`,
+the only version vast.ai offers for it. Details:
 
 - The key is sent only over `https://` (plain `http://` is accepted for `localhost` only; Settings > *Connection*
   > *Server URL*) and never forwarded on a redirect to another host or from https to http; request bodies (some

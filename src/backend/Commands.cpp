@@ -5,6 +5,8 @@
 #include "logic/QueryBuilder.hpp"
 
 #include <cctype>
+#include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -43,6 +45,23 @@ RestSpec extract(RestSpec s, std::string key) {
     s.transform = RestTransform::ExtractKey;
     s.extractKey = std::move(key);
     return s;
+}
+
+RestSpec paged(RestSpec s, std::string key, std::size_t maxItems = 0) {
+    s.transform = RestTransform::Paginate;
+    s.extractKey = std::move(key);
+    s.maxItems = maxItems;
+    return s;
+}
+
+// Billing date range in epoch seconds; empty dates default to the last 24 hours, the end date is inclusive.
+std::pair<double, double> billingRange(const std::string& startDate, const std::string& endDate) {
+    std::optional<double> s, e;
+    if (!startDate.empty()) s = fmt::epochFromDate(startDate);
+    if (!endDate.empty()) {
+        if (auto d = fmt::epochFromDate(endDate)) e = *d + 86399.0;
+    }
+    return {s.value_or(fmt::nowEpoch() - 86400.0), e.value_or(fmt::nowEpoch())};
 }
 
 // Port of vastai.utils.parse_env: docker options string -> env dict.
@@ -129,7 +148,11 @@ ApiCall showIpAddrs() {
                 extract(rest(HttpMethod::Get, "/users/me/ipaddrs", std::nullopt, {{"owner", "me"}}), "results"));
 }
 
-ApiCall showAuditLogs() { return make("Show audit logs", rest(HttpMethod::Get, "/audit_logs/")); }
+ApiCall showAuditLogs() {
+    // Newest first, capped like `vastai show audit-logs`.
+    json query{{"order_by", json::array({{{"col", "id"}, {"dir", "desc"}}})}, {"limit", 1000}};
+    return make("Show audit logs", paged(rest(HttpMethod::Get, "/api/v1/audit_logs/", std::nullopt, query), "audit_logs", 2048));
+}
 
 ApiCall showScheduledJobs() { return make("Show scheduled jobs", rest(HttpMethod::Get, "/commands/schedule_job/")); }
 
@@ -157,8 +180,9 @@ ApiCall showGpuTypes() {
 // ---- Instances -------------------------------------------------------------
 
 ApiCall showInstances() {
-    return make("Show instances",
-                extract(rest(HttpMethod::Get, "/instances/", std::nullopt, {{"owner", "me"}}), "instances"), 60);
+    // The v0 list is deprecated; v1 returns full rows (no select_cols) in pages of at most 25.
+    json query{{"order_by", json::array({{{"col", "id"}, {"dir", "asc"}}})}, {"limit", 25}};
+    return make("Show instances", paged(rest(HttpMethod::Get, "/api/v1/instances/", std::nullopt, query), "instances"), 60);
 }
 
 ApiCall showInstance(Id id) {
@@ -549,16 +573,18 @@ ApiCall deleteDeployment(Id id) {
 // ---- Billing ---------------------------------------------------------------
 
 ApiCall showInvoices(const std::string& startDate, const std::string& endDate) {
-    json query{{"owner", "me"}, {"inc_charges", true}};
-    if (!startDate.empty()) {
-        if (auto e = fmt::epochFromDate(startDate)) query["sdate"] = *e;
-    }
-    if (!endDate.empty()) {
-        if (auto e = fmt::epochFromDate(endDate)) query["edate"] = *e + 86399.0;
-    }
-    if (!query.contains("sdate")) query["sdate"] = fmt::nowEpoch() - 86400.0;
-    if (!query.contains("edate")) query["edate"] = fmt::nowEpoch();
-    return make("Show invoices", extract(rest(HttpMethod::Get, "/users/me/invoices", std::nullopt, query), "invoices"), 120);
+    const auto [sdate, edate] = billingRange(startDate, endDate);
+    json query{{"select_filters", {{"when", {{"gte", sdate}, {"lte", edate}}}}}, {"latest_first", true}, {"limit", 100}};
+    return make("Show invoices", paged(rest(HttpMethod::Get, "/api/v1/invoices/", std::nullopt, query), "results"), 120);
+}
+
+ApiCall showCharges(const std::string& startDate, const std::string& endDate) {
+    const auto [sdate, edate] = billingRange(startDate, endDate);
+    json query{{"select_filters", {{"day", {{"gte", sdate}, {"lte", edate}}}}},
+               {"format", "table"},
+               {"latest_first", true},
+               {"limit", 500}};
+    return make("Show charges", paged(rest(HttpMethod::Get, "/charges/", std::nullopt, query), "results"), 120);
 }
 
 ApiCall showEarnings(const std::string& startDate, const std::string& endDate, std::optional<Id> machineId) {

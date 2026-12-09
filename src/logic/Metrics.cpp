@@ -124,6 +124,80 @@ std::optional<double> creditRunOutHours(double credit, double rate, std::vector<
     return t + left / rate;
 }
 
+BillingSummary summarizeBilling(const json& invoices, const json& charges, double rangeStart, double rangeEnd) {
+    constexpr double kDay = 86400.0;
+    BillingSummary out;
+    std::map<double, std::pair<double, double>> byDay;  // day -> (charges, credits)
+    auto add = [&](const json& src, bool isCharge) {
+        if (!src.is_object()) return;
+        const std::string type = jsonutil::str(src, "type");
+        double amount = jsonutil::num(src, "amount");
+        if (amount == 0.0) return;  // contributes nothing (vastai drops these rows too)
+        // Balance effect, like `vastai show invoices-v1`: charges and paid invoices (credit purchases are negative
+        // in the response) flip sign; transfers and payouts are reported as they are.
+        if (isCharge || (type != "transfer" && type != "payout")) amount = -amount;
+        const auto start = jsonutil::optDouble(src, "start");
+        const auto end = jsonutil::optDouble(src, "end");
+
+        json row{{"start", start ? json(*start) : json(nullptr)},
+                 {"end", end ? json(*end) : json(nullptr)},
+                 {"kind", isCharge ? "charge" : "invoice"},
+                 {"type", type},
+                 {"source", jsonutil::str(src, "source")},
+                 {"description", jsonutil::str(src, "description")},
+                 {"amount", amount}};
+        if (const json* meta = jsonutil::find(src, "metadata"); meta && meta->is_object()) {
+            for (const auto& [k, v] : meta->items()) {
+                if (!row.contains(k)) row[k] = v;
+            }
+        }
+        if (const json* items = jsonutil::find(src, "items"); items && items->is_array() && !items->empty()) {
+            std::string details;
+            for (const auto& it : *items) {
+                std::string d = jsonutil::str(it, "description");
+                if (d.empty()) d = jsonutil::str(it, "amount");
+                if (!details.empty()) details += "; ";
+                details += jsonutil::str(it, "type") + (d.empty() ? "" : ": " + d);
+            }
+            row["details"] = details;
+        }
+        out.rows.push_back(std::move(row));
+        (amount > 0.0 ? out.credits : out.charges) += std::abs(amount);
+
+        // Daily totals: an invoice counts on its day, a charge is spread evenly over the days it covers (clipped
+        // to the requested range, since a contract can have started long before it).
+        auto from = start ? start : end;
+        if (!from) return;
+        double to = isCharge && end && *end > *from ? *end : *from;
+        if (rangeStart > 0.0) from = std::max(*from, rangeStart);
+        if (rangeEnd > 0.0) to = std::min(to, rangeEnd);
+        if (to < *from) to = *from;
+        const double d0 = std::floor(*from / kDay) * kDay;
+        const int n = std::min(static_cast<int>((std::floor(to / kDay) * kDay - d0) / kDay) + 1, 3660);
+        for (int i = 0; i < n; ++i) {
+            auto& d = byDay[d0 + i * kDay];
+            (amount > 0.0 ? d.second : d.first) += std::abs(amount) / n;
+        }
+    };
+    if (invoices.is_array()) {
+        for (const auto& r : invoices) add(r, false);
+    }
+    if (charges.is_array()) {
+        for (const auto& r : charges) add(r, true);
+    }
+    auto when = [](const json& r) {
+        const auto t = jsonutil::optDouble(r, "start");
+        return t ? *t : jsonutil::num(r, "end", 0.0);
+    };
+    std::stable_sort(out.rows.begin(), out.rows.end(), [&](const json& a, const json& b) { return when(a) > when(b); });
+    for (const auto& [day, v] : byDay) {
+        out.days.push_back(day);
+        out.dayCharges.push_back(v.first);
+        out.dayCredits.push_back(v.second);
+    }
+    return out;
+}
+
 std::optional<double> median(std::vector<double> values) {
     if (values.empty()) return std::nullopt;
     std::sort(values.begin(), values.end());
